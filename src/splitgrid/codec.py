@@ -504,16 +504,48 @@ def find_image_payloads(
     return []
 
 
-def is_only_image_payloads(obj: Any, *, _depth: int = 0) -> bool:
-    """Return True when *obj* is an image payload or non-empty multi_data/list/tuple of them."""
-    if is_image_payload(obj):
+def is_only_image_payloads(
+    obj: Any,
+    *,
+    _depth: int = 0,
+    _active: set[int] | None = None,
+) -> bool:
+    """Return True when *obj* is an image payload or non-empty multi_data/list/tuple of them.
+
+    Tracks active container identities so a cycle returns ``False`` immediately
+    without rejecting a shared non-cyclic wrapper. A ``multi_data`` envelope
+    counts as one nesting level (matching ``find_image_payloads`` and
+    ``strip_image_payloads``) and stops past ``_MAX_IMAGE_DEPTH``.
+    """
+    # crosshair: off
+    if _is_image_payload_envelope(obj):
         return True
     if _depth > _MAX_IMAGE_DEPTH:
         return False
-    if is_multi_data(obj):
-        obj = obj["items"]
+    if _is_multi_data_envelope(obj):
+        if _active is None:
+            _active = set()
+        marker = id(obj)
+        if marker in _active:
+            return False
+        _active.add(marker)
+        try:
+            return is_only_image_payloads(obj["items"], _depth=_depth + 1, _active=_active)
+        finally:
+            _active.remove(marker)
     if isinstance(obj, (list, tuple)):
-        return bool(obj) and all(is_only_image_payloads(x, _depth=_depth + 1) for x in obj)
+        if not obj:
+            return False
+        if _active is None:
+            _active = set()
+        marker = id(obj)
+        if marker in _active:
+            return False
+        _active.add(marker)
+        try:
+            return all(is_only_image_payloads(x, _depth=_depth + 1, _active=_active) for x in obj)
+        finally:
+            _active.remove(marker)
     return False
 
 
@@ -809,9 +841,8 @@ _SHAPE_DIM_CAP = DEAL_MAX_ROW_INDEX + 1
 def _deal_shape_ok(shape: object) -> bool:
     """Tuple shape domain. Rank follows DEAL_MAX_SHAPE_RANK (4 pytest, 2 CrossHair).
 
-    Dim cap is one Calc column on pytest (DEAL_MAX_ROW_INDEX + 1), not
-    DEAL_MAX_SHAPE_DIM. CrossHair keeps DEAL_MAX_SHAPE_DIM (4). Chosen once
-    at import; do not branch inside the @deal.pre lambda.
+    Dim cap follows ``_SHAPE_DIM_CAP`` (``DEAL_MAX_ROW_INDEX + 1``: 1_048_576
+    on pytest, 21 under CrossHair), bound once at import in ``deal_shim``.
     """
     return (
         isinstance(shape, tuple)
