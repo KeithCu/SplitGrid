@@ -7,12 +7,9 @@
 
 from __future__ import annotations
 
-import re
-import shutil
-import subprocess
-from pathlib import Path
-
 import pytest
+
+from tests.crosshair import assert_crosshair_clean
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
@@ -22,7 +19,6 @@ from splitgrid.deal_shim import (
     DEAL_MAX_ROW_INDEX,
     DEAL_MAX_SHAPE_DIM,
     DEAL_MAX_SHAPE_RANK,
-    DEAL_MAX_SOURCE,
 )
 from splitgrid.codec import (
     PAYLOAD_CALC_RANGE,
@@ -38,7 +34,7 @@ from splitgrid.codec import (
     is_dataframe_payload,
     is_image_payload,
     is_multi_data,
-    is_numeric_coercible,
+    _is_numeric_coercible_impl,
     is_numeric_grid,
     is_split_grid,
     should_use_binary_envelope,
@@ -47,9 +43,7 @@ from splitgrid.codec import (
 from tests.strip_bundle import deal_pre_present
 from tests.vhs_budget import vhs_max_examples
 
-_CROSSHAIR_ERROR_RE = re.compile(r": error:")
 _CROSSHAIR_TARGETS = (
-    "splitgrid.codec.is_numeric_coercible",
     "splitgrid.codec.is_numeric_grid",
     "splitgrid.codec.cell_count",
     "splitgrid.codec.should_use_binary_envelope",
@@ -78,20 +72,10 @@ _CELL = st.one_of(
 )
 
 
-def _find_crosshair() -> str | None:
-    crosshair_path = shutil.which("crosshair")
-    if crosshair_path:
-        return crosshair_path
-    venv_bin_ch = Path(".venv/bin/crosshair")
-    if venv_bin_ch.exists():
-        return str(venv_bin_ch)
-    return None
-
-
 @given(s=st.text(alphabet=st.characters(blacklist_categories=("Cs",), max_codepoint=127), min_size=1, max_size=40).filter(lambda t: t.strip() != ""))
 @settings(max_examples=vhs_max_examples(80, 800), deadline=None)
 def test_hypothesis_nonempty_strings_never_coercible(s: str) -> None:
-    assert is_numeric_coercible(s) is False
+    assert _is_numeric_coercible_impl(s) is False
 
 
 def test_zero_dim_shape_cell_count() -> None:
@@ -149,19 +133,19 @@ def test_host_pack_split_grid_empty() -> None:
 @given(ws=st.from_regex(r"[ \t\n\r]*", fullmatch=True))
 @settings(max_examples=vhs_max_examples(40, 400), deadline=None)
 def test_hypothesis_whitespace_strings_coercible(ws: str) -> None:
-    assert is_numeric_coercible(ws) is True
+    assert _is_numeric_coercible_impl(ws) is True
 
 
 @given(cells=st.lists(_CELL, max_size=8))
 @settings(max_examples=vhs_max_examples(50, 500), deadline=None)
 def test_hypothesis_numeric_grid_matches_cellwise_1d(cells: list) -> None:
-    assert is_numeric_grid(cells) is all(is_numeric_coercible(c) for c in cells)
+    assert is_numeric_grid(cells) is all(_is_numeric_coercible_impl(c) for c in cells)
 
 
 @given(rows=st.lists(st.lists(_CELL, max_size=5), min_size=1, max_size=5))
 @settings(max_examples=vhs_max_examples(40, 400), deadline=None)
 def test_hypothesis_numeric_grid_matches_cellwise_2d(rows: list[list]) -> None:
-    assert is_numeric_grid(rows) is all(is_numeric_coercible(c) for row in rows for c in row)
+    assert is_numeric_grid(rows) is all(_is_numeric_coercible_impl(c) for row in rows for c in row)
 
 
 @given(
@@ -189,20 +173,20 @@ def test_hypothesis_wire_cell_count_nested_list(rows: list[list[int]]) -> None:
 
 
 def test_zip_code_string_not_coercible() -> None:
-    assert is_numeric_coercible("02138") is False
+    assert _is_numeric_coercible_impl("02138") is False
     assert is_numeric_grid([[1.0, "02138"], [2.0, None]]) is False
     assert is_numeric_grid([[1.0, 2.0], [3.0, None]]) is True
 
 
 def test_is_numeric_coercible_odd_values_return_false() -> None:
     """A list, a dict, or non-ASCII text is not coercible. It must not PreContract."""
-    assert is_numeric_coercible([1]) is False
-    assert is_numeric_coercible({"a": 1}) is False
-    assert is_numeric_coercible("café") is False
-    assert is_numeric_coercible("x" * (DEAL_MAX_SOURCE + 1)) is False
-    assert is_numeric_coercible(None) is True
-    assert is_numeric_coercible(True) is True
-    assert is_numeric_coercible(1) is True
+    assert _is_numeric_coercible_impl([1]) is False
+    assert _is_numeric_coercible_impl({"a": 1}) is False
+    assert _is_numeric_coercible_impl("café") is False
+    assert _is_numeric_coercible_impl("x" * 8193) is False
+    assert _is_numeric_coercible_impl(None) is True
+    assert _is_numeric_coercible_impl(True) is True
+    assert _is_numeric_coercible_impl(1) is True
 
 
 def test_wire_cell_count_split_grid_and_none() -> None:
@@ -211,10 +195,6 @@ def test_wire_cell_count_split_grid_and_none() -> None:
     assert wire_cell_count([]) == 0
     wire = host_pack_split_grid([[1, 2], [3, 4]])
     assert wire_cell_count(wire) == 4
-
-
-def test_empty_grid_is_numeric() -> None:
-    assert is_numeric_grid([]) is True
 
 
 def test_envelope_detectors_minimal_valid() -> None:
@@ -256,9 +236,8 @@ def test_envelope_detectors_reject_malformed() -> None:
 def test_plain_dict_over_shape_dim_unpacks_with_deal() -> None:
     """A word-frequency dict bigger than SHAPE_DIM is an ordinary result.
 
-    Detector @deal.pre used to reject len(dict) > DEAL_MAX_SHAPE_DIM, and
-    host_unpack_data's pre called that deal-wrapped detector first. Both raised
-    PreContractError (AssertionError) before the plain-dict path.
+    A detector pre that rejected it would raise PreContractError in any
+    process that has deal installed, before host_unpack_data's plain-dict path.
     """
     too_many = {f"k{i}": i for i in range(DEAL_MAX_SHAPE_DIM + 1)}
     for det in _DETECTORS:
@@ -307,37 +286,7 @@ def test_host_pack_split_grid_is_split_grid() -> None:
     assert is_multi_data(packed) is False
 
 
-def test_payload_codec_cover_all_33797534946_offs() -> None:
-    """Skip-reason, image suffix, and column-kind helpers stay off; the threshold helper stays on."""
-    import inspect
-
-    import splitgrid.codec as codec
-
-    for name in (
-        "binary_envelope_skip_reason",
-        "image_payload_suffix",
-        "_uniform_column_kind",
-    ):
-        assert "# crosshair: off" in inspect.getsource(getattr(codec, name)), name
-    policy = inspect.getsource(codec.should_use_binary_envelope)
-    assert "# crosshair: off" not in policy
-
-
 @pytest.mark.slow
 @pytest.mark.parametrize("target", _CROSSHAIR_TARGETS)
 def test_crosshair_payload_codec_policy_fqn_if_available(target: str) -> None:
-    crosshair_path = _find_crosshair()
-    if not crosshair_path:
-        pytest.skip("CrossHair concolic execution engine is not installed.")
-    result = subprocess.run(
-        [crosshair_path, "check", "-v", "--report_all", target],
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
-    combined = f"{result.stdout}\n{result.stderr}".strip()
-    print(f"CrossHair output ({target}):\n{combined}")
-    errors = [line for line in combined.splitlines() if _CROSSHAIR_ERROR_RE.search(line)]
-    assert not errors, "CrossHair counterexamples found:\n" + "\n".join(errors)
-    if result.returncode == 2:
-        pytest.fail(f"CrossHair internal error (exit 2):\n{combined}")
+    assert_crosshair_clean(target)

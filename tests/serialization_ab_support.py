@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import hypothesis.strategies as st
+import pytest
 from hypothesis import strategies
 
 import splitgrid.codec as pc
@@ -23,10 +24,10 @@ from splitgrid.codec import (
     ForceBinary,
     child_unpack_data,
     host_pack_data,
-    host_pack_multi_data,
     host_unpack_data,
     is_numeric_grid,
     is_split_grid,
+    pack_multi_data_envelope,
 )
 
 # Set by Makefile (slowtests, vhs) before pytest starts. See tests/vhs_budget.py.
@@ -70,7 +71,7 @@ def assert_cython_vs_python_flatten_parity(
 ) -> None:
     """Compare Cython vs pure-Python flatten components when the extension is loaded."""
     if pc.fast_flatten_grid_2d is None and pc.fast_flatten_grid_1d is None:
-        return
+        pytest.skip("Cython accelerator not available")
 
     with cython_accelerator_context(enabled=True):
         cython_wire = host_pack_data(grid, force="always")
@@ -350,7 +351,7 @@ def codec_child_materialization(grid: list[Any] | list[list[Any]], *, force: For
 def codec_host_decode(grid: list[Any] | list[list[Any]], *, force: ForceBinary) -> Any:
     """Host-side decode only (no venv): split_grid envelope vs nested list wire."""
     wire = host_pack_data(grid, force=force)
-    return host_unpack_data(wire, as_nested_list=True)
+    return host_unpack_data(wire)
 
 
 def flatten_semantic_cells(value: Any) -> list[Any]:
@@ -699,7 +700,7 @@ def multi_range_child_materialization(
     force: ForceBinary = "auto",
 ) -> Any:
     """Child-side materialization for a list of Calc ranges (multi_data envelope)."""
-    return child_unpack_data(host_pack_multi_data(grids, force=force))
+    return child_unpack_data(pack_multi_data_envelope([host_pack_data(grid, force=force) for grid in grids]))
 
 
 

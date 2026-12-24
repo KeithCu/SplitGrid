@@ -52,14 +52,15 @@ Column kinds are `int`, `float`, or `bool`. A column that mixes bool and int is 
 
 There is **no datetime lane** on the float64 buffer. Python `datetime` objects stringify into `strings`. `datetime64` / `timedelta64` ndarrays raise from `child_pack_split_grid` instead of becoming Unix-epoch units. Do not add a `'date'` column kind.
 
-Other 0.2.0 rules (detail in [docs/serialization.md](docs/serialization.md)):
+Other rules (detail in [docs/serialization.md](docs/serialization.md)):
 
 - Rank is 1 or 2. Rank 3+ packs as a list of planes.
 - Jagged 2D grids raise `ValueError`. A row that is not a list or tuple does too.
 - String-map keys must be integers. Two keys that stringify to the same index raise. `wire_str_key` raises on dict keys that collide when stringified.
 - Recursive pack, unpack, and `wire_cell_count` stop at depth 128.
 - A plain dict is walked so a nested envelope unpacks. `calc_range` unpacks the inner grid (no CalcRange wrapper).
-- Image envelopes can be found and written with `find_image_payloads` / `write_image_payload_to_temp`.
+- Only `buffer` bytes make a `split_grid`; a Base64 `b64` string is not decoded.
+- Image envelopes can be found, replaced with `"<image>"`, and written with `find_image_payloads` / `strip_image_payloads` / `write_image_payload_to_temp`.
 
 ## Numbers
 
@@ -143,15 +144,21 @@ from splitgrid import (
     child_unpack_data,
     child_pack_result,
     is_split_grid,
+    pack_dataframe_envelope,
+    pack_image_envelope,
+    pack_multi_data_envelope,
     find_image_payloads,
+    strip_image_payloads,
     write_image_payload_to_temp,
     wire_str_key,
     load_cython_accelerator,
-    get_cython_status_info,
+    host_cython_status_line,
 )
 ```
 
-`host_pack_data(..., force="auto"|"always"|"never")` chooses split-grid vs nested list. `host_pack_multi_data` is a thin `multi_data` wrapper over the same per-grid packing.
+`host_pack_data(..., force="auto"|"always"|"never")` chooses split-grid vs nested list. For several grids, pass a list of `host_pack_data` results to `pack_multi_data_envelope`.
+
+SplitGrid's codec is a subset of WriterAgent's, plus one function WriterAgent does not have: `child_unpack_data`. WriterAgent uses its `CalcRange` there.
 
 Wire contract: [docs/serialization.md](docs/serialization.md). Deal / CrossHair notes: [docs/serialization-verification.md](docs/serialization-verification.md).
 

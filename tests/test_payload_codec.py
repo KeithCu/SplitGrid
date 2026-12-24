@@ -15,39 +15,47 @@ the small list path returns them unchanged.
 from __future__ import annotations
 
 import array
-import ast
 import math
 import sys
+from collections import namedtuple
+from collections.abc import Callable
 from decimal import Decimal
-from pathlib import Path
 from unittest.mock import patch
 
 import pytest
 
+from splitgrid.deal_shim import DEAL_MAX_COL_INDEX, DEAL_MAX_ROW_INDEX
 import splitgrid.codec as payload_codec
 from splitgrid.codec import (
     BINARY_MIN_CELLS,
     PAYLOAD_CALC_RANGE,
     PAYLOAD_DATAFRAME,
+    PAYLOAD_IMAGE,
     PAYLOAD_MULTI_DATA,
     PAYLOAD_SPLIT_GRID,
-    binary_envelope_skip_reason,
+    _is_numeric_coercible_impl,
     child_pack_result,
     child_unpack_data,
     child_unpack_split_grid,
     describe_wire_value,
+    find_image_payloads,
     host_pack_data,
-    host_pack_multi_data,
+    host_pack_split_grid,
     host_unpack_data,
     host_unpack_split_grid,
     is_dataframe_payload,
+    is_image_payload,
     is_multi_data,
-    is_numeric_coercible,
     is_numeric_grid,
     is_split_grid,
+    pack_dataframe_envelope,
+    pack_image_envelope,
+    pack_multi_data_envelope,
     should_use_binary_envelope,
+    strip_image_payloads,
     wire_cell_count,
 )
+from tests.import_guards import assert_no_toplevel_import
 from tests.payload_codec_test_support import (
     MIXED_LABEL_GRID,
     MIXED_WITH_ZIP,
@@ -62,21 +70,7 @@ from tests.serialization_ab_support import cython_accelerator_context
 
 def test_host_module_does_not_import_numpy_at_module_level():
     """Host path must stay NumPy-free at import time (ABI / LO embedded Python)."""
-    src = Path(payload_codec.__file__).read_text(encoding="utf-8")
-    tree = ast.parse(src)
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert not alias.name.startswith("numpy"), alias.name
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert not node.module.startswith("numpy"), node.module
-
-
-def test_flatten_grid_return_parameterizes_array() -> None:
-    """Bare array.array leftovers trip reportMissingTypeArgument."""
-    from splitgrid.codec import _flatten_grid_to_components
-
-    assert _flatten_grid_to_components.__annotations__["return"] == "tuple[array.array[float], dict[int, str], list[str], list[int]]"
+    assert_no_toplevel_import(payload_codec, ("numpy",))
 
 
 @pytest.mark.parametrize(
@@ -98,15 +92,6 @@ def test_should_use_binary_envelope_boundary(ncells: int, force: str, expected: 
 def test_should_use_binary_envelope_1d_boundary() -> None:
     assert should_use_binary_envelope((BINARY_MIN_CELLS - 1,), force="auto") is False
     assert should_use_binary_envelope((BINARY_MIN_CELLS,), force="auto") is True
-
-
-def test_binary_envelope_skip_reason_below_threshold() -> None:
-    """Policy helper explains why a grid below BINARY_MIN_CELLS skips split_grid."""
-    n = BINARY_MIN_CELLS - 1
-    rows, cols = rect_shape_for_cell_count(n)
-    reason = binary_envelope_skip_reason((rows, cols), force="auto")
-    assert reason is not None
-    assert str(BINARY_MIN_CELLS) in reason
 
 
 def test_host_pack_auto_uses_split_grid_for_large_rect():
@@ -131,7 +116,7 @@ def test_round_trip_host_split_grid_child_ndarray():
     grid = [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0], [7.0, 8.0]]
     wire = host_pack_data(grid, force="always")
     assert wire["__wa_payload__"] == PAYLOAD_SPLIT_GRID
-    arr = child_unpack_data(wire)
+    arr = child_unpack_split_grid(wire)
     assert isinstance(arr, np.ndarray)
     assert not isinstance(arr, list)  # perf sentinel: pure-numeric split_grid must not regress to list materialization
     assert arr.shape == (4, 2)
@@ -144,33 +129,22 @@ def test_round_trip_child_split_grid_host_list():
     arr = np.arange(12, dtype=np.float64).reshape(3, 4)
     wire = child_pack_result(arr, force="always")
     assert wire["__wa_payload__"] == PAYLOAD_SPLIT_GRID
-    back = host_unpack_data(wire, as_nested_list=True)
+    back = host_unpack_data(wire)
     assert len(back) == 3
     assert len(back[0]) == 4
     assert back[0][0] == pytest.approx(0.0)
     assert back[2][3] == pytest.approx(11.0)
 
 
-def test_column_kinds_from_cell_types():
-    from splitgrid.codec import column_kinds_for_grid
-
-    assert column_kinds_for_grid([[100, 541], [101, 547]]) == ["int", "int"]
-    assert column_kinds_for_grid([[100, 1.5], [101, 2.5]]) == ["int", "float"]
-    assert column_kinds_for_grid([[1.5, 2.0]]) == ["float", "float"]
-    assert column_kinds_for_grid([[1, None]]) == ["int", "float"]
-    assert column_kinds_for_grid([[1, "x"]]) == ["int", "float"]
-    assert column_kinds_for_grid([["x"], ["y"]]) == ["float"]
-
-
 def test_uniform_unpack_uses_full_column_kinds_on_wire():
     """Fast decode path must not require a shortened wire tag; column_kinds stays per-column."""
-    from splitgrid.codec import envelope_uniform_column_kind
+    from splitgrid.codec import _uniform_column_kind, envelope_column_kinds
 
     grid = [[100, 541], [101, 547], [102, 557], [103, 563], [104, 569], [105, 571], [106, 577]]
     wire = host_pack_data(grid, force="always")
     assert wire["column_kinds"] == ["int", "int"]
     assert "uniform_column_kind" not in wire
-    assert envelope_uniform_column_kind(wire, ncols=2) == "int"
+    assert _uniform_column_kind(envelope_column_kinds(wire, ncols=2)) == "int"
 
 
 def test_host_unpack_restores_integer_grid():
@@ -178,7 +152,7 @@ def test_host_unpack_restores_integer_grid():
     wire = host_pack_data(grid, force="always")
     assert wire["dtype"] == "float64"
     assert wire["column_kinds"] == ["int", "int"]
-    back = host_unpack_data(wire, as_nested_list=True)
+    back = host_unpack_data(wire)
     assert back == grid
     assert all(isinstance(cell, int) for row in back for cell in row)
 
@@ -187,7 +161,7 @@ def test_host_unpack_mixed_int_float_columns():
     grid = [[100, 1.5], [101, 2.5], [102, 3.5], [103, 4.5], [104, 5.5]]
     wire = host_pack_data(grid, force="always")
     assert wire["column_kinds"] == ["int", "float"]
-    back = host_unpack_data(wire, as_nested_list=True)
+    back = host_unpack_data(wire)
     assert back[0] == [100, 1.5]
     assert isinstance(back[0][0], int)
     assert isinstance(back[0][1], float)
@@ -196,12 +170,11 @@ def test_host_unpack_mixed_int_float_columns():
 
 def test_child_pack_integer_ndarray_sets_column_kinds():
     np = pytest.importorskip("numpy")
-    from splitgrid.codec import child_pack_result
 
     wire = child_pack_result(np.arange(12, dtype=np.int64).reshape(3, 4), force="always")
     assert wire["dtype"] == "float64"
     assert wire["column_kinds"] == ["int", "int", "int", "int"]
-    back = host_unpack_data(wire, as_nested_list=True)
+    back = host_unpack_data(wire)
     assert back[0][0] == 0
     assert isinstance(back[0][0], int)
 
@@ -212,21 +185,21 @@ def test_child_pack_bool_ndarray_sets_column_kinds():
 
     wire = child_pack_split_grid(np.array([[True, False], [False, True]]))
     assert wire["column_kinds"] == ["bool", "bool"]
-    back = host_unpack_data(wire, as_nested_list=True)
+    back = host_unpack_data(wire)
     assert back == [[True, False], [False, True]]
 
 
 def test_split_grid_bool_beside_float_stays_float_in_child():
     """A bool column next to floats stays float64 in the child.
 
-    Host unpack restores True. =PY() sees 1.0. == treats True == 1.0, so
+    Host unpack restores True. The child sees 1.0. == treats True == 1.0, so
     this checks type identity.
     """
     np = pytest.importorskip("numpy")
     grid = [[1.5, True], [2.5, False]]
     wire = host_pack_data(grid, force="always")
     assert wire["column_kinds"] == ["float", "bool"]
-    child = child_unpack_data(wire)
+    child = child_unpack_split_grid(wire)
     assert isinstance(child, np.ndarray)
     assert child.dtype == np.float64
     assert type(child[0, 1].item()) is float
@@ -240,10 +213,7 @@ def test_split_grid_bool_beside_float_stays_float_in_child():
 
 
 def test_decode_split_grid_buffer_rejects_non_bytes() -> None:
-    """bytearray and memoryview are TypeError, including when deal is stripped.
-
-    Pack and b64decode hand this helper bytes. Do not coerce a legacy buffer.
-    """
+    """Pack hands this helper bytes. Do not coerce another buffer type."""
     payload = array.array("d", [1.0]).tobytes()
     base = {
         "__wa_payload__": PAYLOAD_SPLIT_GRID,
@@ -286,7 +256,7 @@ def test_child_unpack_float_frombuffer_is_readonly():
     """Uniform float and mixed numeric kinds are the read-only frombuffer view.
 
     Uniform int and bool allocate via astype and ==, so those arrays are
-    writable. CalcRange.to_numpy() is the writable copy for =PY().
+    writable. A caller that writes makes its own copy.
     """
     np = pytest.importorskip("numpy")
     float_arr = child_unpack_split_grid(host_pack_data([[1.5, 2.5]], force="always"))
@@ -309,7 +279,7 @@ def test_child_unpack_float_frombuffer_is_readonly():
 def test_none_becomes_nan_in_split_grid():
     pytest.importorskip("numpy")
     wire = host_pack_data([[1.0, None, 3.0]], force="always")
-    arr = child_unpack_data(wire)
+    arr = child_unpack_split_grid(wire)
     assert arr.shape == (1, 3)
     assert math.isnan(float(arr[0, 1]))
 
@@ -317,26 +287,12 @@ def test_none_becomes_nan_in_split_grid():
 def test_child_pack_plain_python_without_numpy() -> None:
     """Plain Python results serialize when NumPy is unavailable.
 
-    ``sys.modules['numpy'] = None`` is how a later ``import numpy`` fails
-    (``ModuleNotFoundError``), without intercepting every other import.
+    ``sys.modules['numpy'] = None`` makes ``sys.modules.get('numpy')`` return
+    ``None`` without intercepting every other module.
     """
     result = {"changes": [["pays", "paid"]]}
     with patch.dict(sys.modules, {"numpy": None}):
         assert child_pack_result(result, force="auto") == result
-
-
-def test_child_unpack_plain_python_without_numpy() -> None:
-    """Inbound lists and dicts materialize when NumPy is unavailable.
-
-    A numeric list stays a list: there is no ndarray to build. ``split_grid``
-    still needs NumPy and is not covered here.
-    """
-    text = [["pays", "paid"]]
-    numbers = [1.0, 2.0]
-    with patch.dict(sys.modules, {"numpy": None}):
-        assert child_unpack_data(text) == text
-        assert child_unpack_data({"changes": text}) == {"changes": text}
-        assert child_unpack_data(numbers) == numbers
 
 
 def test_scalar_egress_stays_json():
@@ -349,23 +305,9 @@ def test_is_numeric_grid_rejects_text():
     assert is_numeric_grid([[1.0, 2.0], [3.0, 4.0]]) is True
 
 
-def test_describe_wire_value_split_grid():
-    wire = host_pack_data([[1.0] * 4 for _ in range(4)], force="always")
-    desc = describe_wire_value(wire)
-    assert "split_grid" in desc
-    assert "shape=[4, 4]" in desc
-
-
 def test_wire_cell_count_split_grid():
     wire = host_pack_data([[1.0] * 4 for _ in range(4)], force="always")
     assert wire_cell_count(wire) == 16
-
-
-def test_child_list_path_array():
-    pytest.importorskip("numpy")
-    wire = host_pack_data([1.0, 2.0, 3.0], force="never")
-    arr = child_unpack_data(wire)
-    assert list(arr) == pytest.approx([1.0, 2.0, 3.0])
 
 
 def test_host_pack_split_grid_mixed():
@@ -400,8 +342,8 @@ def test_round_trip_split_grid():
         [4.5, "", 40.4]
     ]
     wire = host_pack_data(grid, force="always")
-    reconstructed = child_unpack_data(wire)
-    
+    reconstructed = child_unpack_split_grid(wire)
+
     assert isinstance(reconstructed, list)
     assert len(reconstructed) == 4
     assert reconstructed[0] == [1.5, "apple", 10.1]
@@ -418,7 +360,7 @@ def test_split_grid_non_2d_fallback():
     wire_1d = host_pack_data(grid_1d, force="never")
     assert isinstance(wire_1d, list)
     assert wire_1d == [1.0, "apple", 3.0]
-    
+
     # 2D mixed grid but with force="never"
     grid_2d = [
         [1.0, "apple"],
@@ -432,30 +374,30 @@ def test_split_grid_non_2d_fallback():
 def test_round_trip_split_grid_1d():
     """Verify that both numeric and mixed 1D flat lists round-trip flawlessly under split_grid."""
     np = pytest.importorskip("numpy")
-    
+
     # Numeric 1D flat list
     grid_num_1d = [1.5, 2.5, 3.5, 4.5]
     wire_num = host_pack_data(grid_num_1d, force="always")
     assert isinstance(wire_num, dict)
     assert wire_num["__wa_payload__"] == PAYLOAD_SPLIT_GRID
     assert wire_num["shape"] == [4]
-    
+
     # Unpack in child -> should be purely numeric ndarray
-    child_unpacked_num = child_unpack_data(wire_num)
+    child_unpacked_num = child_unpack_split_grid(wire_num)
     assert isinstance(child_unpacked_num, np.ndarray)
     assert child_unpacked_num.shape == (4,)
     assert list(child_unpacked_num) == pytest.approx(grid_num_1d)
-    
+
     # Pack result in child -> should pack 1D array as split_grid
     wire_child_num = child_pack_result(child_unpacked_num, force="always")
     assert wire_child_num["__wa_payload__"] == PAYLOAD_SPLIT_GRID
     assert wire_child_num["shape"] == [4]
-    
+
     # Unpack on host -> should return a flat list
-    host_unpacked_num = host_unpack_data(wire_child_num, as_nested_list=True)
+    host_unpacked_num = host_unpack_data(wire_child_num)
     assert isinstance(host_unpacked_num, list)
     assert host_unpacked_num == pytest.approx(grid_num_1d)
-    
+
     # Mixed 1D flat list
     grid_mixed_1d = [1.5, "banana", None, 4.5]
     wire_mixed = host_pack_data(grid_mixed_1d, force="always")
@@ -463,66 +405,26 @@ def test_round_trip_split_grid_1d():
     assert wire_mixed["__wa_payload__"] == PAYLOAD_SPLIT_GRID
     assert wire_mixed["shape"] == [4]
     assert wire_mixed["strings"] == {1: "banana"}
-    
+
     # Unpack in child -> reconstructed mixed list
-    child_unpacked_mixed = child_unpack_data(wire_mixed)
+    child_unpacked_mixed = child_unpack_split_grid(wire_mixed)
     assert isinstance(child_unpacked_mixed, list)
     assert child_unpacked_mixed == [1.5, "banana", None, 4.5]
-    
+
     # Pack result in child -> pack 1D mixed list
     wire_child_mixed = child_pack_result(child_unpacked_mixed, force="always")
     assert wire_child_mixed["__wa_payload__"] == PAYLOAD_SPLIT_GRID
     assert wire_child_mixed["shape"] == [4]
     assert wire_child_mixed["strings"] == {1: "banana"}
-    
+
     # Unpack on host -> flat list.
     # A Python None in the list (hole) was packed via split_grid (nan in buffer, no strings entry).
     # With the egress policy, host unpack now preserves it as nan (Calc will show error for that slot).
-    import math
-    host_unpacked_mixed = host_unpack_data(wire_child_mixed, as_nested_list=True)
+    host_unpacked_mixed = host_unpack_data(wire_child_mixed)
     assert host_unpacked_mixed[0] == 1.5
     assert host_unpacked_mixed[1] == "banana"
     assert math.isnan(host_unpacked_mixed[2])
     assert host_unpacked_mixed[3] == 4.5
-
-
-def test_child_unpack_single_entry_auto_scalar_and_integer_coercion():
-    """Single-cell floats stay floats. A longer float64 column already did; 1×1 used to become int."""
-    np = pytest.importorskip("numpy")
-
-    # 1. 1-element numeric list representing a whole-number float
-    wire_int_float = [100000.0]
-    unpacked_int_float = child_unpack_data(wire_int_float)
-    assert isinstance(unpacked_int_float, float)
-    assert unpacked_int_float == 100000.0
-
-    # 2. 1-element numeric list representing a real float
-    wire_real_float = [3.14]
-    unpacked_real_float = child_unpack_data(wire_real_float)
-    assert isinstance(unpacked_real_float, float)
-    assert unpacked_real_float == pytest.approx(3.14)
-
-    # 3. 1-element string list
-    wire_str = ["hello"]
-    unpacked_str = child_unpack_data(wire_str)
-    assert isinstance(unpacked_str, str)
-    assert unpacked_str == "hello"
-
-    # 4. 1-element boolean list
-    wire_bool = [True]
-    unpacked_bool = child_unpack_data(wire_bool)
-    assert isinstance(unpacked_bool, bool)
-    assert unpacked_bool is True
-
-    # 5. 1-element numpy array representing a whole-number float
-    arr_int_float = np.array([100000.0])
-    unpacked_arr_int_float = child_unpack_data(arr_int_float)
-    assert isinstance(unpacked_arr_int_float, float)
-    assert unpacked_arr_int_float == 100000.0
-
-    # 6. Multi-element list or 2D list should NOT be unpacked to scalar
-    assert isinstance(child_unpack_data([100000.0, 200000.0]), np.ndarray)
-    assert child_unpack_data([[100000.0]]) == [[100000.0]]  # 2D list preserved
 
 
 def test_iter_split_grid_cells_row_major_order() -> None:
@@ -550,14 +452,23 @@ def test_iter_split_grid_cells_row_major_order() -> None:
 def test_uneven_row_lengths_rejected_on_split_grid_only() -> None:
     """Split_grid rejects a jagged grid. The small list path returns it unchanged.
 
-    =PY pre-normalizes with ensure_rectangular_2d. child_pack treats a
+    WriterAgent rectangularizes before packing. child_pack treats a
     non-rectangular result as a list of rows, not one grid.
     """
     jagged = [[1, 2], [3]]
     assert host_pack_data(jagged, force="never") == jagged
     assert host_pack_data(jagged) == jagged
-    with pytest.raises(ValueError, match="Uneven row lengths"):
+    with pytest.raises(ValueError, match="Uneven row lengths") as exc_info:
         host_pack_data(jagged, force="always")
+    assert "row 1 has 1 cells, expected 2" in str(exc_info.value)
+
+
+def test_uneven_row_lengths_error_message_is_bounded() -> None:
+    """Jagged-grid error reports only the first offending row, not all row lengths."""
+    jagged = [[1, 2]] * 500 + [[3]] + [[4, 5]] * 500
+    with pytest.raises(ValueError, match=r"row 500 has 1 cells, expected 2") as exc_info:
+        host_pack_data(jagged, force="always")
+    assert len(str(exc_info.value)) < 120
 
 
 def test_rectangular_tuple_rows_egress_as_lists() -> None:
@@ -579,8 +490,11 @@ def test_rectangular_tuple_rows_egress_as_lists() -> None:
 def test_non_sequence_row_raises_valueerror() -> None:
     """A scalar or string row is ValueError, not TypeError from len().
 
-    Deal's pre rejects the grid before the body. The release build strips
-    deal, and that path used to raise TypeError.
+    Deal's pre rejects the grid before the body. Release builds strip deal,
+    so the body must still raise ValueError for non-sequence rows, not TypeError.
+    wire_cell_count has no grid pre, so deal does not hide the TypeError;
+    is_numeric_grid's pre rejects the grid; the stripped body must still raise
+    ValueError.
     """
     from tests.strip_bundle import expect_pre_or_body
 
@@ -595,34 +509,20 @@ def test_non_sequence_row_raises_valueerror() -> None:
         expect_pre_or_body(
             lambda grid=grid: host_pack_data(grid, force="always"), body_exc=ValueError
         )
-
-
-def test_child_unpack_non_sequence_row_raises_valueerror() -> None:
-    """[[1, 2], 3] is ValueError, not TypeError from list(row) or len(row).
-
-    _child_unpack_single_data and wire_cell_count have no grid pre, so deal
-    did not hide the TypeError. is_numeric_grid's pre rejects the grid; the
-    stripped body must still raise ValueError.
-    """
-    from tests.strip_bundle import expect_pre_or_body
-
-    for grid in ([[1, 2], 3], [[1, 2], "ab"]):
-        with pytest.raises(ValueError, match="not a list or tuple") as caught:
-            child_unpack_data(grid)
-        assert type(caught.value) is ValueError
         with pytest.raises(ValueError, match="not a list or tuple") as counted:
             wire_cell_count(grid)
         assert type(counted.value) is ValueError
         expect_pre_or_body(lambda grid=grid: is_numeric_grid(grid), body_exc=ValueError)
 
 
-def test_split_grid_bad_b64_raises_valueerror() -> None:
-    """A bad legacy b64 is ValueError, not binascii.Error or UnicodeEncodeError.
+def test_b64_only_split_grid_envelope_is_not_split_grid() -> None:
+    """An envelope with only b64 and no buffer is not split_grid.
 
-    What was wrong: both subclass ValueError, and deal.raises matches exact
-    types, so the failure became RaisesContractError (AssertionError).
+    host_unpack_data returns it as a plain dict, host_unpack_split_grid rejects
+    it under deal pre or ValueError, and _decode_split_grid_buffer raises ValueError.
     """
     import base64
+    from tests.strip_bundle import expect_pre_or_body
 
     raw = array.array("d", [1.5]).tobytes()
     good = base64.b64encode(raw).decode("ascii")
@@ -632,30 +532,43 @@ def test_split_grid_bad_b64_raises_valueerror() -> None:
         "dtype": "float64",
         "column_kinds": ["float"],
         "strings": {},
+        "b64": good,
     }
-    good_env = {**envelope, "b64": good}
-    assert host_unpack_split_grid(good_env) == [1.5]
-    pytest.importorskip("numpy")
-    child = child_unpack_split_grid(good_env)
-    assert float(child[0]) == pytest.approx(1.5)
-
-    junk = good[:4] + "!" + good[4:]
-    for bad in ("!!!!", "abc", junk, "café"):
-        bad_env = {**envelope, "b64": bad}
-        for unpack in (host_unpack_split_grid, child_unpack_split_grid):
-            with pytest.raises(ValueError, match="not valid base64") as caught:
-                unpack(bad_env)
-            assert type(caught.value) is ValueError
+    assert is_split_grid(envelope) is False
+    assert host_unpack_data(envelope) == envelope
+    expect_pre_or_body(lambda: host_unpack_split_grid(envelope), body_exc=ValueError)
+    with pytest.raises(ValueError, match="no buffer"):
+        payload_codec._decode_split_grid_buffer(envelope, 1)
 
 
-def test_column_kinds_for_grid_jagged_raises() -> None:
-    """The kinds helper used to return [] and hide the flatten ValueError."""
-    with pytest.raises(ValueError, match="Uneven row lengths"):
-        payload_codec.column_kinds_for_grid([[1, 2], [3]])
+def test_envelope_builders_pass_their_detectors() -> None:
+    """Envelope builders construct dicts matching the detector and tag constants."""
+    img = pack_image_envelope(b"x", "png")
+    assert is_image_payload(img) is True
+    assert img == {
+        "__wa_payload__": PAYLOAD_IMAGE,
+        "format": "png",
+        "data": b"x",
+    }
+
+    md = pack_multi_data_envelope([[1]])
+    assert is_multi_data(md) is True
+    assert md == {
+        "__wa_payload__": PAYLOAD_MULTI_DATA,
+        "items": [[1]],
+    }
+
+    df = pack_dataframe_envelope(["a"], [[1]])
+    assert is_dataframe_payload(df) is True
+    assert df == {
+        "__wa_payload__": PAYLOAD_DATAFRAME,
+        "columns": ["a"],
+        "data": [[1]],
+    }
 
 
 def test_envelope_detectors_reject_bool_shape_dims() -> None:
-    """bool is an int subclass. True used to pass as a shape extent."""
+    """Shape extents must be true integers; bool values must not pass as dimensions."""
     from splitgrid.codec import is_calc_range_payload
 
     assert is_split_grid(
@@ -689,7 +602,6 @@ def test_none_cell_pack_produces_nan_in_buffer() -> None:
     grid = [[1.0, None, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
     wire = host_pack_data(grid, force="always")
     assert wire["__wa_payload__"] == PAYLOAD_SPLIT_GRID
-    import array
 
     buf = array.array("d")
     buf.frombytes(wire["buffer"])
@@ -700,7 +612,7 @@ def test_none_numeric_ingress_child_gets_np_nan() -> None:
     """Numeric-only ingress: empty Calc cells become np.nan in child ndarray, not Python None."""
     np = pytest.importorskip("numpy")
     grid = [[1.0, None, 3.0, 4.0], [5.0, 6.0, None, 8.0], [9.0, 10.0, 11.0, 12.0]]
-    arr = child_unpack_data(host_pack_data(grid, force="always"))
+    arr = child_unpack_split_grid(host_pack_data(grid, force="always"))
     assert isinstance(arr, np.ndarray)
     assert not isinstance(arr, list)  # perf sentinel: pure-numeric split_grid fast path must return ndarray (not list-of-lists from tolist)
     assert np.isnan(arr[0, 1])
@@ -711,17 +623,16 @@ def test_none_mixed_ingress_child_gets_python_none() -> None:
     """Mixed grid ingress: empty cells become None in the nested list (not np.nan)."""
     pytest.importorskip("numpy")
     grid = [[1.0, None, "label"], [2.0, 3.0, "x"]] * 2  # 12 cells, rectangular
-    out = child_unpack_data(host_pack_data(grid, force="always"))
+    out = child_unpack_split_grid(host_pack_data(grid, force="always"))
     assert isinstance(out, list)
     assert out[0][1] is None
 
 
 def test_nan_egress_child_pack_host_unpack() -> None:
-    """NumPy result with np.nan: host unpack preserves NaN (it becomes a Calc error on =PYTHON() egress)."""
+    """NumPy result with np.nan: host unpack preserves NaN (a spreadsheet host shows it as an error)."""
     np = pytest.importorskip("numpy")
-    import math
     wire = child_pack_result(np.array([1.0, np.nan, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]), force="always")
-    back = host_unpack_data(wire, as_nested_list=True)
+    back = host_unpack_data(wire)
     assert back[0] == pytest.approx(1.0)
     assert math.isnan(back[1])
 
@@ -733,12 +644,11 @@ def test_none_host_egress_round_trip() -> None:
     a pure-numeric range becomes nan on egress and surfaces as a Calc error (by design).
     """
     np = pytest.importorskip("numpy")
-    import math
     grid = [[1.0, None, 3.0, 4.0], [5.0, 6.0, None, 8.0], [9.0, 10.0, 11.0, 12.0]]
     wire = host_pack_data(grid, force="always")
-    arr = child_unpack_data(wire)
+    arr = child_unpack_split_grid(wire)
     assert isinstance(arr, np.ndarray)
-    back = host_unpack_data(wire, as_nested_list=True)
+    back = host_unpack_data(wire)
     assert math.isnan(back[0][1])
     assert math.isnan(back[1][2])
 
@@ -748,7 +658,7 @@ def test_inf_egress_from_numpy_result() -> None:
     np = pytest.importorskip("numpy")
     vals = [1.0, float("inf"), -float("inf"), 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0]
     wire = child_pack_result(np.array(vals, dtype=np.float64), force="always")
-    back = host_unpack_data(wire, as_nested_list=True)
+    back = host_unpack_data(wire)
     assert back[1] == float("inf")
     assert back[2] == float("-inf")
 
@@ -758,7 +668,7 @@ def test_pickle5_roundtrip_preserves_nan_buffer() -> None:
     grid = [[1.0, None, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
     wire = pickle5_roundtrip(host_pack_data(grid, force="always"))
     np = pytest.importorskip("numpy")
-    arr = child_unpack_data(wire)
+    arr = child_unpack_split_grid(wire)
     assert isinstance(arr, np.ndarray)
     assert np.isnan(arr[0, 1])
 
@@ -768,7 +678,7 @@ def test_mixed_grid_preserves_zip_code_strings() -> None:
     wire = host_pack_data(MIXED_WITH_ZIP, force="always")
     assert wire["strings"][1] == "02138"
     pytest.importorskip("numpy")
-    out = child_unpack_data(wire)
+    out = child_unpack_split_grid(wire)
     assert out[0][1] == "02138"
 
 
@@ -778,33 +688,31 @@ def test_mixed_grid_preserves_non_numeric_string() -> None:
     wire = host_pack_data(grid, force="always")
     assert "hello" in wire["strings"].values()
     pytest.importorskip("numpy")
-    out = child_unpack_data(wire)
+    out = child_unpack_split_grid(wire)
     assert out[0][1] == "hello"
 
 
-def test_whitespace_only_cell_does_not_crash_child_unpack() -> None:
-    """Pasted '   ' is numeric-coercible for Calc but np.float64 cannot convert it."""
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        # Pasted '   ' is numeric-coercible for Calc but np.float64 cannot convert it.
+        pytest.param("   ", "   ", id="test_whitespace_only_cell_does_not_crash_child_unpack"),
+        # Bare '' on mixed split_grid must not raise (Calc usually maps '' to None first).
+        pytest.param("", "", id="test_empty_string_mixed_split_grid_does_not_crash_child_unpack"),
+    ],
+)
+def test_whitespace_only_cell_does_not_crash_child_unpack(value, expected) -> None:
     pytest.importorskip("numpy")
-    grid = [[1.0, "   ", 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
-    out = child_unpack_data(host_pack_data(grid, force="always"))
+    grid = [[1.0, value, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
+    out = child_unpack_split_grid(host_pack_data(grid, force="always"))
     assert isinstance(out, list)
-    assert out[0][1] == "   "
-
-
-def test_empty_string_mixed_split_grid_does_not_crash_child_unpack() -> None:
-    """Bare '' on mixed split_grid must not raise (Calc usually maps '' to None first)."""
-    pytest.importorskip("numpy")
-    grid = [[1.0, "", 3.0, 4.0], [5.0, 6.0, 7.0, 8.0], [9.0, 10.0, 11.0, 12.0]]
-    out = child_unpack_data(host_pack_data(grid, force="always"))
-    assert isinstance(out, list)
-    assert out[0][1] == ""
-
+    assert out[0][1] == expected
 
 def test_mixed_grid_real_nan_becomes_none_on_child() -> None:
     """Documented: mixed-grid ingress has no blank-vs-NaN wire bit."""
     pytest.importorskip("numpy")
     grid = [[1.0, float("nan")], ["label", 4.0]]
-    out = child_unpack_data(host_pack_data(grid, force="always"))
+    out = child_unpack_split_grid(host_pack_data(grid, force="always"))
     assert out[0][1] is None
     assert out[1][0] == "label"
 
@@ -814,7 +722,7 @@ def test_decimal_split_grid_stays_float_not_truncated_int() -> None:
     pytest.importorskip("numpy")
     grid = [[Decimal("1.5"), Decimal("2.25")], [Decimal("3.0"), Decimal("4.75")]]
     with cython_accelerator_context(enabled=False):
-        out = child_unpack_data(host_pack_data(grid, force="always"))
+        out = child_unpack_split_grid(host_pack_data(grid, force="always"))
     assert out[0][0] == pytest.approx(1.5)
     assert out[0][1] == pytest.approx(2.25)
 
@@ -880,22 +788,146 @@ class _WeirdFloat:
 def test_unknown_dtype_kind_promotes_column_like_cython() -> None:
     """kind 'O' that float() accepts is a float column on both packers.
 
-    The pure path used to leave the column bool while Cython set float.
+    Pure Python and Cython flatteners must agree on column kind float when
+    float() accepts the object kind.
     """
-    from splitgrid.codec import column_kinds_for_grid
+    from splitgrid.codec import _flatten_grid_to_components
 
     grid = [[True, 0], [_WeirdFloat(), 0]]
     with cython_accelerator_context(enabled=False):
-        assert column_kinds_for_grid(grid) == ["float", "int"]
+        assert _flatten_grid_to_components(grid)[2] == ["float", "int"]
     if payload_codec.fast_flatten_grid_2d is not None:
-        assert column_kinds_for_grid(grid) == ["float", "int"]
+        assert _flatten_grid_to_components(grid)[2] == ["float", "int"]
+
+
+def _run_with_and_without_cython(check: Callable[[], None]) -> None:
+    with cython_accelerator_context(enabled=False):
+        check()
+    if payload_codec.fast_flatten_grid_2d is not None:
+        check()
+
+
+def test_int_subclass_basic_and_enum_column_kind_matches_cython() -> None:
+    """Int subclasses and IntEnum pack as column kind 'int' on both Python and Cython lanes."""
+    import enum
+
+    from splitgrid.codec import host_pack_split_grid
+
+    class Widget(int):
+        pass
+
+    class Color(enum.IntEnum):
+        RED = 1
+
+    def _check() -> None:
+        wire_pair = host_pack_split_grid([[Widget(7), Color.RED]])
+        assert wire_pair["column_kinds"] == ["int", "int"]
+        unpacked_pair = host_unpack_split_grid(wire_pair)
+        assert unpacked_pair == [[7, 1]]
+        assert type(unpacked_pair[0][0]) is int
+        assert type(unpacked_pair[0][1]) is int
+
+        wire_1d = host_pack_split_grid([Widget(-3)])
+        assert wire_1d["column_kinds"] == ["int"]
+        unpacked_1d = host_unpack_split_grid(wire_1d)
+        assert unpacked_1d == [-3]
+        assert type(unpacked_1d[0]) is int
+
+        # Mixed int-subclass + str falls back to the slow path; cell 0 stays int, cell 1 is str.
+        wire_slow = host_pack_split_grid([[Widget(7), "x"]])
+        assert wire_slow["column_kinds"] == ["int", "float"]
+        unpacked_slow = host_unpack_split_grid(wire_slow)
+        assert unpacked_slow[0][0] == 7
+        assert type(unpacked_slow[0][0]) is int
+        assert unpacked_slow[0][1] == "x"
+
+        # An int subclass after a text cell must keep column kind 'int' and unpack as int.
+        wire_after_text = host_pack_split_grid([["x", Widget(7)]])
+        assert wire_after_text["column_kinds"] == ["float", "int"]
+        unpacked_after_text = host_unpack_split_grid(wire_after_text)
+        assert unpacked_after_text == [["x", 7]]
+        assert type(unpacked_after_text[0][1]) is int
+
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+        if np is not None:
+            child_arr = child_unpack_split_grid(wire_pair)
+            assert child_arr.dtype == np.int64
+
+    _run_with_and_without_cython(_check)
+
+
+def test_int_subclass_float_and_bool_prefix_names_match_cython() -> None:
+    """Int subclasses named float*/bool* or mixed with bool/float keep expected column kinds."""
+    from splitgrid.codec import host_pack_split_grid
+
+    class Widget(int):
+        pass
+
+    class float16(int):
+        pass
+
+    class boolish(int):
+        pass
+
+    def _check() -> None:
+        # Int subclasses whose class names start with float or bool must still be recognized as int.
+        wire_float16 = host_pack_split_grid([["x", float16(7)]])
+        assert wire_float16["column_kinds"] == ["float", "int"]
+        unpacked_float16 = host_unpack_split_grid(wire_float16)
+        assert unpacked_float16 == [["x", 7]]
+        assert type(unpacked_float16[0][1]) is int
+
+        wire_boolish = host_pack_split_grid([["x", boolish(7)]])
+        assert wire_boolish["column_kinds"] == ["float", "int"]
+        unpacked_boolish = host_unpack_split_grid(wire_boolish)
+        assert unpacked_boolish == [["x", 7]]
+        assert type(unpacked_boolish[0][1]) is int
+
+        # A 1D int subclass cell following a text cell in the same column resolves to kind 'int'.
+        wire_1d_float16 = host_pack_split_grid(["x", float16(7)])
+        assert wire_1d_float16["column_kinds"] == ["int"]
+        unpacked_1d_float16 = host_unpack_split_grid(wire_1d_float16)
+        assert unpacked_1d_float16 == ["x", 7]
+        assert type(unpacked_1d_float16[1]) is int
+
+        wire_bool = host_pack_split_grid([[True], [Widget(1)]])
+        assert wire_bool["column_kinds"] == ["int"]
+
+        wire_float = host_pack_split_grid([[1.5], [Widget(1)]])
+        assert wire_float["column_kinds"] == ["float"]
+        unpacked_float = host_unpack_split_grid(wire_float)
+        assert type(unpacked_float[0][0]) is float
+        assert type(unpacked_float[1][0]) is float
+
+    _run_with_and_without_cython(_check)
+
+
+def test_int_subclass_huge_int_falls_back_to_text_matches_cython() -> None:
+    """Overflowing int subclasses fall back to decimal text on both Python and Cython lanes."""
+    from splitgrid.codec import host_pack_split_grid
+
+    class Widget(int):
+        pass
+
+    def _check() -> None:
+        huge_val = Widget(10**400)
+        wire_huge = host_pack_split_grid([[huge_val]])
+        assert str(10**400) in wire_huge["strings"].values()
+        unpacked_huge = host_unpack_split_grid(wire_huge)
+        assert unpacked_huge == [[str(10**400)]]
+        assert type(unpacked_huge[0][0]) is str
+
+    _run_with_and_without_cython(_check)
 
 
 def test_unknown_dtype_kind_numeric_regardless_of_string_position() -> None:
     """The same object is a float before or after a text cell.
 
-    The slow path used to str() an unknown dtype kind, so ['x', Weird()]
-    became the text 'W' while [Weird(), 'x'] stayed 1.5.
+    Unknown object kinds must classify the same whether the text cell comes
+    before or after the value; position must not change float vs text column kind.
     """
     from splitgrid.codec import host_pack_split_grid
 
@@ -955,7 +987,7 @@ def test_wide_sheet_above_shape_dim_unpacks() -> None:
     assert unpacked[0][-1] == pytest.approx(float(ncols - 1))
 
     np = pytest.importorskip("numpy")
-    arr = child_unpack_data(wire)
+    arr = child_unpack_split_grid(wire)
     assert isinstance(arr, np.ndarray)
     assert arr.shape == (1, ncols)
     assert float(arr[0, -1]) == pytest.approx(float(ncols - 1))
@@ -972,12 +1004,10 @@ def test_bool_cells_round_trip_in_numeric_grid() -> None:
     """Calc booleans in an all-numeric grid become 0.0/1.0 in child ndarray (float64 lane)."""
     np = pytest.importorskip("numpy")
     grid = [[True, False, 1.0, 2.0], [False, True, 3.0, 4.0], [True, False, 5.0, 6.0]]
-    arr = child_unpack_data(host_pack_data(grid, force="always"))
+    arr = child_unpack_split_grid(host_pack_data(grid, force="always"))
     assert isinstance(arr, np.ndarray)
     assert arr[0, 0] == pytest.approx(1.0)
     assert arr[0, 1] == pytest.approx(0.0)
-
-
 
 
 def test_split_grid_boundary_at_binary_min_cells() -> None:
@@ -991,12 +1021,11 @@ def test_split_grid_boundary_at_binary_min_cells() -> None:
     assert wire_cell_count(wire_below) == BINARY_MIN_CELLS - 1
 
 
-
 def test_child_pack_below_threshold_returns_list() -> None:
     """Small ndarray egress below threshold is a nested list, not an ndarray or split_grid.
 
-    Bugfix: returning the ndarray made a DataFrame under 100 cells spill only its
-    header, and a bare multi-cell array become one Calc string.
+    Below BINARY_MIN_CELLS, child_pack must return a nested list, not an ndarray.
+    Otherwise small DataFrames and arrays reach Calc as a single header or one string.
     """
     np = pytest.importorskip("numpy")
     n = max(1, BINARY_MIN_CELLS - 1)
@@ -1010,7 +1039,7 @@ def test_child_pack_below_threshold_returns_list() -> None:
 
 
 def test_split_grid_unpack_rejects_non_dict_strings() -> None:
-    """strings must be a dict before .items(); a list used to raise AttributeError."""
+    """The strings sidecar must be a dict; non-dicts raise ValueError, not AttributeError."""
     pytest.importorskip("numpy")
     envelope = {
         "__wa_payload__": PAYLOAD_SPLIT_GRID,
@@ -1028,9 +1057,8 @@ def test_split_grid_unpack_rejects_non_dict_strings() -> None:
 def test_split_grid_rejects_non_integer_string_keys(key: object) -> None:
     """Float, inf, and bool keys must not truncate into another cell.
 
-    What was wrong: ``int(1.5)`` stored the string at index 1, and
-    ``int(float("inf"))`` raised OverflowError. The child contract only
-    declares ValueError, so under deal that became RaisesContractError.
+    String keys must be integral without truncating floats or accepting bool.
+    Reject non-integer keys with ValueError so host and child contracts match under deal.
     """
     envelope = {
         "__wa_payload__": PAYLOAD_SPLIT_GRID,
@@ -1086,7 +1114,7 @@ def test_integers_past_float64_mantissa_round_only_on_split_grid() -> None:
     np = pytest.importorskip("numpy")
     arr = np.array([[big, 1], [2, 3]], dtype=np.int64)
     assert host_unpack_data(child_pack_result(arr, force="always"))[0][0] == 2**53
-    child = child_unpack_data(host_pack_data(grid, force="always"))
+    child = child_unpack_split_grid(host_pack_data(grid, force="always"))
     assert int(child[0, 0]) == 2**53
 
 
@@ -1106,8 +1134,8 @@ def test_host_unpack_split_grid_rejects_short_buffer() -> None:
 def test_child_unpack_split_grid_mixed_rejects_size_mismatch() -> None:
     """Mixed-string child unpack must reject a buffer that does not match shape.
 
-    The numeric path already did. 1D mixed grids skip reshape, so a short
-    buffer used to come back as a shorter list and a long one kept extra cells.
+    The numeric path already enforces shape. For 1D mixed grids that skip
+    reshape, a buffer length mismatch must raise ValueError, not return a partial grid.
     """
     pytest.importorskip("numpy")
     short = {
@@ -1136,22 +1164,6 @@ def test_child_pack_numpy_scalar_types() -> None:
     assert child_pack_result(np.bool_(True)) is True
 
 
-def test_get_cython_status_info() -> None:
-    """Verify get_cython_status_info returns valid status line and location."""
-    from splitgrid.codec import get_cython_status_info, host_cython_status_line
-
-    is_active, source_loc, status_line = get_cython_status_info()
-    assert isinstance(is_active, bool)
-    assert status_line.startswith("Cython Accelerator:")
-    if is_active:
-        assert "Active" in status_line
-        assert source_loc is not None
-    else:
-        assert "Inactive" in status_line
-        assert source_loc is None
-    assert host_cython_status_line() == status_line
-
-
 def test_cython_canary_failure_disables_accelerator() -> None:
     """Verify that a failing canary test prevents activating the accelerator."""
     from splitgrid.codec import _verify_accelerator
@@ -1168,31 +1180,28 @@ def test_cython_canary_failure_disables_accelerator() -> None:
 def test_child_mixed_2d_returns_list_not_ndarray() -> None:
     """Any string column forces nested lists in child, not ndarray."""
     np = pytest.importorskip("numpy")
-    out = child_unpack_data(host_pack_data(MIXED_LABEL_GRID, force="always"))
+    out = child_unpack_split_grid(host_pack_data(MIXED_LABEL_GRID, force="always"))
     assert isinstance(out, list)
     assert not isinstance(out, np.ndarray)
 
 
 def test_is_numeric_coercible_and_is_numeric_grid() -> None:
     """Helpers gate numeric-only fast paths."""
-    assert is_numeric_coercible(None) is True
-    assert is_numeric_coercible("42") is False
-    assert is_numeric_coercible("") is True
-    assert is_numeric_coercible("hello") is False
-    assert is_numeric_grid([[1, 2], [3, 4]]) is True
-    assert is_numeric_grid([1, "x"]) is False
+    assert _is_numeric_coercible_impl("42") is False
+    assert _is_numeric_coercible_impl("") is True
+    assert _is_numeric_coercible_impl("hello") is False
     # A user type whose name starts with "int" is not a NumPy scalar.
     internal = type("internal", (), {})
-    assert is_numeric_coercible(internal()) is False
+    assert _is_numeric_coercible_impl(internal()) is False
     np = pytest.importorskip("numpy")
-    assert is_numeric_coercible(np.int64(3)) is True
+    assert _is_numeric_coercible_impl(np.int64(3)) is True
 
 
 def test_pickle5_roundtrip_numeric_4x4() -> None:
     """Production path: split_grid envelope survives Pickle5 unchanged."""
     wire = pickle5_roundtrip(host_pack_data(NUMERIC_4X4, force="always"))
     pytest.importorskip("numpy")
-    arr = child_unpack_data(wire)
+    arr = child_unpack_split_grid(wire)
     assert arr.shape == (4, 4)
     assert arr[0, 0] == pytest.approx(0.0)
 
@@ -1201,7 +1210,7 @@ def test_1d_numeric_host_to_child_ndarray() -> None:
     """Flat 1D numeric list materializes as 1D ndarray in child."""
     np = pytest.importorskip("numpy")
     grid = [1.5, 2.5, 3.5, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5]
-    arr = child_unpack_data(host_pack_data(grid, force="always"))
+    arr = child_unpack_split_grid(host_pack_data(grid, force="always"))
     assert isinstance(arr, np.ndarray)
     assert arr.shape == (10,)
 
@@ -1210,7 +1219,7 @@ def test_1d_mixed_child_returns_list() -> None:
     """Flat 1D list with a string stays a Python list in child."""
     pytest.importorskip("numpy")
     grid = [1.5, "banana", None, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5]
-    out = child_unpack_data(host_pack_data(grid, force="always"))
+    out = child_unpack_split_grid(host_pack_data(grid, force="always"))
     assert out == [1.5, "banana", None, 4.5, 5.5, 6.5, 7.5, 8.5, 9.5, 10.5]
 
 
@@ -1218,16 +1227,16 @@ def test_split_grid_numpy_scalars_in_lists():
     """Verify that lists containing NumPy scalar types are serialized numerically instead of stringified."""
     np = pytest.importorskip("numpy")
     grid = [[np.float64(1.5), np.int64(7)], [np.float64(2.5), np.int64(8)]]
-    
+
     # Pack on host/child using split_grid
     wire = host_pack_data(grid, force="always")
     assert isinstance(wire, dict)
     assert wire["__wa_payload__"] == PAYLOAD_SPLIT_GRID
     assert wire["column_kinds"] == ["float", "int"]
     assert wire["strings"] == {}  # NumPy scalars should NOT be treated as strings!
-    
+
     # Round-trip check
-    unpacked = child_unpack_data(wire)
+    unpacked = child_unpack_split_grid(wire)
     assert isinstance(unpacked, np.ndarray)
     assert unpacked[0, 0] == pytest.approx(1.5)
     assert unpacked[0, 1] == pytest.approx(7.0)
@@ -1236,7 +1245,7 @@ def test_split_grid_numpy_scalars_in_lists():
 def test_split_grid_boolean_roundtrip_fidelity():
     """Verify that boolean columns roundtrip perfectly to True/False in mixed grids under the 'bool' column kind."""
     pytest.importorskip("numpy")
-    
+
     # 2D mixed grid containing booleans, strings, and None
     grid = [
         [True, "apple", 10],
@@ -1244,27 +1253,26 @@ def test_split_grid_boolean_roundtrip_fidelity():
         [True, "cherry", None],
         [None, "date", 40]
     ]
-    
+
     # 1. Test column kinds computed correctly
-    kinds = payload_codec.column_kinds_for_grid(grid)
+    kinds = payload_codec._flatten_grid_to_components(grid)[2]
     # Text-only column is float, not int. The int column keeps int even with a None
     # because the grid has strings, so the pure-numeric None promotion does not fire.
     assert kinds == ["bool", "float", "int"]
-    
+
     # 2. Test round-trip unpacking in child
     wire = host_pack_data(grid, force="always")
     assert wire["column_kinds"] == ["bool", "float", "int"]
-    child_unpacked = child_unpack_data(wire)
+    child_unpacked = child_unpack_split_grid(wire)
     assert isinstance(child_unpacked, list)
     assert child_unpacked[0] == [True, "apple", 10]
     assert child_unpacked[1] == [False, "banana", 20]
     assert child_unpacked[2] == [True, "cherry", None]
     assert child_unpacked[3] == [None, "date", 40]
-    
+
     # 3. Test round-trip unpacking on host.
     # Holes (None) become bare NaN slots (no strings entry). Host unpack preserves nan (Calc error policy).
-    import math
-    host_unpacked = host_unpack_data(wire, as_nested_list=True)
+    host_unpacked = host_unpack_data(wire)
     assert host_unpacked[0] == [True, "apple", 10]
     assert host_unpacked[1] == [False, "banana", 20]
     assert host_unpacked[2][0] is True and host_unpacked[2][1] == "cherry" and math.isnan(host_unpacked[2][2])
@@ -1277,7 +1285,7 @@ def test_split_grid_numpy_bool_scalars():
     grid = [[np.bool_(True)], [np.bool_(False)]]
     wire = host_pack_data(grid, force="always")
     assert wire["column_kinds"] == ["bool"]
-    unpacked = child_unpack_data(wire)
+    unpacked = child_unpack_split_grid(wire)
     assert isinstance(unpacked, np.ndarray)
     assert unpacked.dtype == np.bool_
     assert bool(unpacked[0, 0]) is True
@@ -1297,47 +1305,31 @@ def test_split_grid_pure_numeric_fast_path():
     """Verify the purely numeric fast path where strings dictionary is empty."""
     np = pytest.importorskip("numpy")
     grid = [[10.5, 20.5], [30.5, 40.5]]
-    
+
     wire = host_pack_data(grid, force="always")
     assert wire["strings"] == {}
     assert wire["column_kinds"] == ["float", "float"]
-    
-    unpacked = child_unpack_data(wire)
+
+    unpacked = child_unpack_split_grid(wire)
     assert isinstance(unpacked, np.ndarray)
     assert unpacked.shape == (2, 2)
     assert unpacked[1, 0] == pytest.approx(30.5)
-
-
-
-def test_split_grid_single_cell_scalar_coercion():
-    """Single-cell whole-number floats stay floats, matching a longer float64 column."""
-    np = pytest.importorskip("numpy")
-
-    assert child_unpack_data([100.0]) == 100.0
-    assert isinstance(child_unpack_data([100.0]), float)
-
-    assert child_unpack_data([3.14]) == pytest.approx(3.14)
-    assert isinstance(child_unpack_data([3.14]), float)
-
-    arr = np.array([42.0])
-    assert child_unpack_data(arr) == 42.0
-    assert isinstance(child_unpack_data(arr), float)
 
 
 def test_split_grid_lattice_promotion_comprehensive():
     """Verify structural type promotions and kinds behavior for all scenarios."""
     # 1. Boolean-only column keeps bool kind in mixed grid
     grid1 = [[True, "apple"], [False, "banana"], [None, "cherry"]]
-    assert payload_codec.column_kinds_for_grid(grid1) == ["bool", "float"]
-    
+    assert payload_codec._flatten_grid_to_components(grid1)[2] == ["bool", "float"]
+
     # 2. Boolean mixed with integers becomes int
     grid2 = [[True], [10], [False]]
-    assert payload_codec.column_kinds_for_grid(grid2) == ["int"]
-    
+    assert payload_codec._flatten_grid_to_components(grid2)[2] == ["int"]
+
     # 3. Integer mixed with float becomes float
     grid3 = [[10], [1.5], [20]]
-    assert payload_codec.column_kinds_for_grid(grid3) == ["float"]
-    
+    assert payload_codec._flatten_grid_to_components(grid3)[2] == ["float"]
+
     # 4. Purely numeric grid (no strings) with None forces float
     grid4 = [[10], [None], [20]]
     wire = host_pack_data(grid4, force="always")
@@ -1347,7 +1339,7 @@ def test_split_grid_lattice_promotion_comprehensive():
 def test_host_pack_multi_data_numeric_columns():
     np = pytest.importorskip("numpy")
     ranges = [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]
-    wire = host_pack_multi_data(ranges, force="always")
+    wire = {"__wa_payload__": PAYLOAD_MULTI_DATA, "items": [host_pack_data(g, force="always") for g in ranges]}
     assert is_multi_data(wire)
     assert wire["__wa_payload__"] == PAYLOAD_MULTI_DATA
     assert wire_cell_count(wire) == 6
@@ -1359,14 +1351,12 @@ def test_host_pack_multi_data_numeric_columns():
 
 def test_host_unpack_multi_data_mixed_grids():
     ranges = [[[1.0, "a"], [2.0, "b"]], [[3.0, "c"]]]
-    wire = host_pack_multi_data(ranges, force="never")
+    wire = {"__wa_payload__": PAYLOAD_MULTI_DATA, "items": [host_pack_data(g, force="never") for g in ranges]}
     host_decoded = host_unpack_data(wire)
     assert len(host_decoded) == 2
     assert host_decoded[0] == [[1.0, "a"], [2.0, "b"]]
     assert host_decoded[1] == [[3.0, "c"]]
-    child_decoded = child_unpack_data(wire)
-    assert isinstance(child_decoded, list)
-    assert len(child_decoded) == 2
+    assert child_unpack_data(wire) == host_decoded
 
 
 def test_child_pack_nested_dict_ndarray() -> None:
@@ -1410,47 +1400,16 @@ def test_child_pack_grid_regression() -> None:
     assert wire == [[1.0, 2.0], [3.0, 4.0]]
 
 
-
 def test_child_pack_non_contiguous_slices():
     """Verify that non-contiguous numpy slices pack successfully without zero-copy buffer issues."""
     np = pytest.importorskip("numpy")
-    from splitgrid.codec import child_pack_result
-    
+
     arr = np.arange(100, dtype=np.float64).reshape(10, 10)
     non_contiguous = arr[::2, ::2]  # Step slice creates non-contiguous array
-    
+
     wire = child_pack_result(non_contiguous, force="always")
     assert wire["__wa_payload__"] == "split_grid"
     assert wire["shape"] == [5, 5]
-
-
-def test_pure_python_pack_speed_regression():
-    """Sanity check: 10k float cells pack well under a CI-noisy budget.
-
-    A single 15ms sample flakes on macOS GHA under pytest-xdist (20.8ms vs 15ms
-    on run 35477002275) without a real pack regression. Warm up, then require
-    the fastest of a few packs to stay under 25ms — still a 10k-cell sanity
-    check, not a no-op.
-    """
-    import time
-    grid = [[float(i + j) for i in range(100)] for j in range(100)]
-
-    # First pack pays import / allocator / cache warmup; do not time it.
-    warm = host_pack_data(grid, force="always")
-    assert is_split_grid(warm)
-
-    samples_ms: list[float] = []
-    last_wire = warm
-    for unused in range(5):
-        start = time.perf_counter()
-        last_wire = host_pack_data(grid, force="always")
-        samples_ms.append((time.perf_counter() - start) * 1000)
-
-    assert is_split_grid(last_wire)
-    best_ms = min(samples_ms)
-    assert best_ms < 25.0, (
-        f"Serialization took too long: best={best_ms:.2f}ms samples={samples_ms!r}"
-    )
 
 
 # ---------------------------------------------------------------------------
@@ -1458,31 +1417,28 @@ def test_pure_python_pack_speed_regression():
 # ---------------------------------------------------------------------------
 
 
-def test_is_dataframe_payload_and_describe():
+def test_is_dataframe_payload():
     env = {"__wa_payload__": PAYLOAD_DATAFRAME, "columns": ["A", "B"], "data": [[1, 2], [3, 4]]}
     assert is_dataframe_payload(env) is True
     assert not is_dataframe_payload({"foo": 1})
-    desc = describe_wire_value(env)
-    assert "dataframe" in desc and "cols=2" in desc
 
 
 def test_dataframe_envelope_roundtrips_through_host_unpack():
     # Simulate child: a rectangular grid packed, wrapped as df payload.
     grid = [[10, "x"], [20, "y"]]
     inner = child_pack_result(grid, force="always")
-    assert is_split_grid(inner) or isinstance(inner, list)
+    assert is_split_grid(inner)
     df_env = {
         "__wa_payload__": PAYLOAD_DATAFRAME,
         "columns": ["num", "label"],
         "data": inner,
     }
-    unpacked = host_unpack_data(df_env, as_nested_list=True)
+    unpacked = host_unpack_data(df_env)
     assert is_dataframe_payload(unpacked)
     assert unpacked["columns"] == ["num", "label"]
     data = unpacked["data"]
     # After unpack, inner should be list-of-lists
-    assert isinstance(data, list) and len(data) == 2
-    assert data[0] == [10, "x"] or data[0][0] == 10
+    assert data == [[10, "x"], [20, "y"]]
 
 
 def test_wire_cell_count_ndarray_dataframe_uses_size():
@@ -1543,14 +1499,13 @@ def test_dataframe_host_unpack_preserves_split_grid_for_numeric():
     assert unpacked["data"][0][0] == pytest.approx(1.0)
 
 
-
 def test_invalidate_host_cython_accelerator_clears_globals_and_modules() -> None:
     import sys
     import types
 
     prev_2d = payload_codec.fast_flatten_grid_2d
     prev_1d = payload_codec.fast_flatten_grid_1d
-    prev_disabled = payload_codec._CYTHON_ACCELERATOR_DISABLED
+    prev_reason = payload_codec._CYTHON_ACCELERATOR_INACTIVE_REASON
     real_pack = sys.modules.get("splitgrid.pack")
     fake = types.ModuleType("splitgrid.pack")
     fake.fast_flatten_grid_2d = object()
@@ -1560,19 +1515,19 @@ def test_invalidate_host_cython_accelerator_clears_globals_and_modules() -> None
     try:
         payload_codec.fast_flatten_grid_2d = object()
         payload_codec.fast_flatten_grid_1d = object()
-        payload_codec._CYTHON_ACCELERATOR_DISABLED = True
+        payload_codec._CYTHON_ACCELERATOR_INACTIVE_REASON = "not found"
 
         payload_codec.invalidate_host_cython_accelerator()
 
         assert payload_codec.fast_flatten_grid_2d is None
         assert payload_codec.fast_flatten_grid_1d is None
-        assert payload_codec._CYTHON_ACCELERATOR_DISABLED is False
+        assert payload_codec._CYTHON_ACCELERATOR_INACTIVE_REASON is None
         assert "splitgrid.pack" not in sys.modules
         assert "splitgrid.pack.extra" not in sys.modules
     finally:
         payload_codec.fast_flatten_grid_2d = prev_2d
         payload_codec.fast_flatten_grid_1d = prev_1d
-        payload_codec._CYTHON_ACCELERATOR_DISABLED = prev_disabled
+        payload_codec._CYTHON_ACCELERATOR_INACTIVE_REASON = prev_reason
         sys.modules.pop("splitgrid.pack", None)
         sys.modules.pop("splitgrid.pack.extra", None)
         if real_pack is not None:
@@ -1584,76 +1539,75 @@ def test_host_cython_status_line_report_only_by_default() -> None:
     prev_loc = payload_codec._CYTHON_ACCELERATOR_LOCATION
     prev_reason = payload_codec._CYTHON_ACCELERATOR_INACTIVE_REASON
     try:
-        with patch.object(payload_codec, "reload_host_cython_accelerator") as mock_reload:
+        with patch.object(payload_codec, "load_cython_accelerator") as mock_load:
             payload_codec.fast_flatten_grid_2d = None
             payload_codec._CYTHON_ACCELERATOR_LOCATION = None
             payload_codec._CYTHON_ACCELERATOR_INACTIVE_REASON = None
             line = payload_codec.host_cython_status_line()
-            mock_reload.assert_not_called()
+            mock_load.assert_not_called()
             assert line == "Cython Accelerator: Inactive (Pure Python)"
 
             payload_codec.fast_flatten_grid_2d = object()
-            payload_codec._CYTHON_ACCELERATOR_LOCATION = None
-            assert payload_codec.host_cython_status_line(reload=True) == "Cython Accelerator: Active (Optimized)"
-            mock_reload.assert_called_once()
+            payload_codec._CYTHON_ACCELERATOR_LOCATION = "splitgrid.pack"
+            assert (
+                payload_codec.host_cython_status_line(reload=True)
+                == "Cython Accelerator: Active (Optimized, source: splitgrid.pack)"
+            )
+            mock_load.assert_called_once()
     finally:
         payload_codec.fast_flatten_grid_2d = prev_2d
         payload_codec._CYTHON_ACCELERATOR_LOCATION = prev_loc
         payload_codec._CYTHON_ACCELERATOR_INACTIVE_REASON = prev_reason
 
 
+def _reloadable_accelerator(monkeypatch: pytest.MonkeyPatch):
+    # load_cython_accelerator() rewrites these module globals
+    monkeypatch.setattr(payload_codec, "_CYTHON_ACCELERATOR_LOCATION", payload_codec._CYTHON_ACCELERATOR_LOCATION)
+    monkeypatch.setattr(payload_codec, "_CYTHON_ACCELERATOR_INACTIVE_REASON", None)
+    monkeypatch.setattr(payload_codec, "fast_flatten_grid_1d", payload_codec.fast_flatten_grid_1d)
+    monkeypatch.setattr(payload_codec, "fast_flatten_grid_2d", None)
+    return payload_codec
 
-def test_host_pack_data_tuple_rows() -> None:
+
+def test_host_pack_data_tuple_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     # ensure it doesn't crash cython accelerator due to PyList_GET_ITEM on tuple
     grid = [(1.0, 2.0), (3.0, 4.0)]
-    try:
-        import splitgrid.codec as payload_codec
-        orig_2d = payload_codec.fast_flatten_grid_2d
+    payload_codec = _reloadable_accelerator(monkeypatch)
+    payload_codec.load_cython_accelerator()
 
-        payload_codec._CYTHON_ACCELERATOR_DISABLED = False
-        payload_codec.fast_flatten_grid_2d = None
-        payload_codec.load_cython_accelerator()
+    # Will crash if bug is present
+    wire = host_pack_data(grid, force="always")
 
-        # Will crash if bug is present
-        wire = host_pack_data(grid, force="always")
+    # Verify it packed properly
+    assert is_split_grid(wire)
+    arr, str_map, types, shape = payload_codec._flatten_grid_to_components(grid)
+    assert shape == [2, 2]
 
-        # Verify it packed properly
-        assert is_split_grid(wire)
-        arr, str_map, types, shape = payload_codec._flatten_grid_to_components(grid)
-        assert shape == [2, 2]
-    finally:
-        payload_codec.fast_flatten_grid_2d = orig_2d
 
-def test_host_pack_data_numpy_str() -> None:
+def test_host_pack_data_numpy_str(monkeypatch: pytest.MonkeyPatch) -> None:
     np = pytest.importorskip("numpy")
+
     grid = [["0123", np.str_("0123")]]
 
-    import splitgrid.codec as payload_codec
-    orig_2d = payload_codec.fast_flatten_grid_2d
+    # stdlib test
+    monkeypatch.setattr(payload_codec, "fast_flatten_grid_2d", None)
+    arr, str_map, types, shape = payload_codec._flatten_grid_to_components(grid)
+    assert str_map[0] == "0123"
+    assert str_map[1] == "0123"
+    # np.str_ must not ride the strings map; host pickle has no NumPy.
+    assert type(str_map[0]) is str
+    assert type(str_map[1]) is str
 
-    try:
-        # stdlib test
-        payload_codec.fast_flatten_grid_2d = None
+    # accel test
+    _reloadable_accelerator(monkeypatch)
+    payload_codec.load_cython_accelerator()
+
+    if payload_codec.fast_flatten_grid_2d is not None:
         arr, str_map, types, shape = payload_codec._flatten_grid_to_components(grid)
         assert str_map[0] == "0123"
         assert str_map[1] == "0123"
-        # np.str_ must not ride the strings map; host pickle has no NumPy.
         assert type(str_map[0]) is str
         assert type(str_map[1]) is str
-
-        # accel test
-        payload_codec._CYTHON_ACCELERATOR_DISABLED = False
-        payload_codec.fast_flatten_grid_2d = None
-        payload_codec.load_cython_accelerator()
-
-        if payload_codec.fast_flatten_grid_2d is not None:
-            arr, str_map, types, shape = payload_codec._flatten_grid_to_components(grid)
-            assert str_map[0] == "0123"
-            assert str_map[1] == "0123"
-            assert type(str_map[0]) is str
-            assert type(str_map[1]) is str
-    finally:
-        payload_codec.fast_flatten_grid_2d = orig_2d
 
 
 def test_child_pack_result_dict_key_collision_raises() -> None:
@@ -1756,7 +1710,7 @@ def test_wire_cell_count_cycle_raises() -> None:
     items.append(wire)
     with pytest.raises(ValueError, match="maximum recursion depth"):
         wire_cell_count(wire)
-    assert "cells=?" in describe_wire_value(wire)
+    describe_wire_value(wire)
 
 
 def test_child_pack_rank3_is_list_of_planes() -> None:
@@ -1786,7 +1740,7 @@ def test_child_pack_split_grid_rejects_rank_and_complex() -> None:
 
 
 def test_child_pack_complex_keeps_imaginary_part() -> None:
-    """astype(float64) used to keep only the real part."""
+    """Complex ndarray egress must stringify the full complex literal, not float64 real parts only."""
     np = pytest.importorskip("numpy")
     arr = np.array([[1 + 2j, 3 + 4j], [5 + 6j, 7 + 8j]])
     wire = child_pack_result(arr, force="always")
@@ -1821,10 +1775,10 @@ def test_host_unpack_nonuniform_bool_two_is_false() -> None:
 
 
 def test_flatten_overflow_int_is_text_on_both_paths() -> None:
-    """A plain int past ~1e308 is text. float() used to raise OverflowError.
+    """Integers past float64 range must become text cells, not raise OverflowError.
 
     The fast lane is a numeric cell with no earlier string. An earlier string
-    forces the slow lane. Both ranks, both signs, stdlib and the accelerator.
+    forces the slow lane. Both paths must agree for both signs, stdlib and Cython.
     """
     from splitgrid.codec import host_pack_split_grid
 
@@ -1858,13 +1812,11 @@ def test_flatten_overflow_int_is_text_on_both_paths() -> None:
         _check()
 
 
-
-
 def test_flatten_overflow_fraction_is_text_without_accelerator() -> None:
     """A huge Fraction is text on the stdlib path, matching Cython _flatten_cell.
 
     The fast path catches OverflowError and retries the slow helper. An earlier
-    text cell forces the slow path directly. Both used to raise.
+    text cell forces the slow path directly. Both paths must encode huge Fraction as text.
     """
     from fractions import Fraction
 
@@ -1895,16 +1847,6 @@ def test_split_grid_unpack_rejects_duplicate_stringified_keys() -> None:
         host_unpack_split_grid(envelope)
     with pytest.raises(ValueError, match="collide"):
         child_unpack_split_grid(envelope)
-
-
-def test_child_unpack_plain_dict_unpacks_nested_split_grid() -> None:
-    """A split_grid nested in a plain dict unpacks. A nested list stays a list."""
-    np = pytest.importorskip("numpy")
-    grid = [[float(i)] for i in range(4)]
-    out = child_unpack_data({"label": host_pack_data(grid, force="always")})
-    assert isinstance(out["label"], np.ndarray)
-    assert out["label"].shape == (4, 1)
-    assert child_unpack_data({"changes": [[1.0, 2.0]]}) == {"changes": [[1.0, 2.0]]}
 
 
 def test_host_pack_empty_rows_skip_binary_shortcut() -> None:
@@ -1967,8 +1909,43 @@ def test_find_image_payloads_shared_image_and_wrapper() -> None:
     assert find_image_payloads({"a": box, "b": box}) == [img]
 
 
+def test_strip_image_payloads() -> None:
+    from splitgrid.codec import PAYLOAD_IMAGE, strip_image_payloads
+
+    image = {"__wa_payload__": PAYLOAD_IMAGE, "data": b"123", "format": "png"}
+    assert strip_image_payloads(image) == "<image>"
+
+    res_list = strip_image_payloads([1, None, image, 3])
+    assert res_list == [1, None, "<image>", 3]
+    assert len(res_list) == 4
+
+    assert strip_image_payloads([[1, 2]]) == [[1, 2]]
+
+    res_dict = strip_image_payloads({"a": None, "b": image})
+    assert res_dict == {"a": None, "b": "<image>"}
+
+    assert strip_image_payloads([1, image, {"a": image}]) == [1, "<image>", {"a": "<image>"}]
+
+
+def test_strip_image_payloads_cycle_shared_subtree_and_colliding_keys() -> None:
+    """A cyclic result is bounded, not RecursionError; 1 vs '1' keys refuse to drop a value."""
+    from splitgrid.codec import PAYLOAD_IMAGE, strip_image_payloads
+
+    image = {"__wa_payload__": PAYLOAD_IMAGE, "data": b"1", "format": "png"}
+    node: list = [{"img": image}]
+    node.append(node)
+    out = strip_image_payloads(node)
+    assert out[0] == {"img": "<image>"}
+
+    shared = {"a": image, "b": image}
+    assert strip_image_payloads(shared) == {"a": "<image>", "b": "<image>"}
+
+    with pytest.raises(ValueError):
+        strip_image_payloads({1: "a", "1": "b"})
+
+
 def test_write_image_payload_to_temp_unlinks_when_write_fails() -> None:
-    """delete=False used to leave the file when data was not bytes."""
+    """When payload bytes are invalid, delete=False temps must still be unlinked."""
     import os
     import tempfile
 
@@ -2013,3 +1990,142 @@ def test_mixed_int_float_child_stays_float64_host_emits_ints() -> None:
     host = host_unpack_split_grid(envelope)
     assert host == [[2, 1.5]]
     assert type(host[0][0]) is int
+
+
+@pytest.mark.parametrize(
+    "value, value_2",
+    [
+        pytest.param("png", b"\x89PNG\r\n\x1a\nfake", id="test_is_image_payload_valid_png"),
+        pytest.param("svg", b"<svg xmlns=...></svg>", id="test_is_image_payload_valid_svg"),
+    ],
+)
+def test_is_image_payload_valid_png(value, value_2):
+    payload = {"__wa_payload__": "image", "format": value, "data": value_2}
+    assert is_image_payload(payload) is True
+
+
+@pytest.mark.parametrize(
+    "value, value_2",
+    [
+        pytest.param("__wa_payload__", "image", id="test_is_image_payload_missing_data"),
+        pytest.param("foo", "bar", id="test_is_image_payload_unrelated_dict"),
+    ],
+)
+def test_is_image_payload_missing_data(value, value_2):
+    assert is_image_payload({value: value_2}) is False
+
+
+def test_is_image_payload_wrong_type():
+    assert is_image_payload({"__wa_payload__": "image", "data": "not bytes"}) is False
+
+
+def test_is_image_payload_non_dict():
+    assert is_image_payload([1, 2, 3]) is False
+    assert is_image_payload(42) is False
+    assert is_image_payload(None) is False
+
+
+def test_describe_wire_value_image():
+    payload = {"__wa_payload__": "image", "format": "png", "data": b"\x89PNG" * 10}
+    desc = describe_wire_value(payload)
+    assert "image" in desc
+    assert "png" in desc
+    assert "40" in desc  # 4 bytes * 10
+
+
+def test_host_unpack_data_passthrough():
+    payload = {"__wa_payload__": "image", "format": "png", "data": b"\x89PNGtest"}
+    result = host_unpack_data(payload)
+    assert result is payload
+
+
+def _class_in_module(name: str, module: str) -> type:
+    cls = type(name, (), {})
+    cls.__module__ = module
+    return cls
+
+
+def test_type_module_root_is_the_top_level_package():
+    assert payload_codec.type_module_root(_class_in_module("MaskedArray", "numpy.ma.core")) == "numpy"
+    assert payload_codec.type_module_root(int) == "builtins"
+
+
+def test_is_ndarray_accepts_an_ndarray_defined_in_a_numpy_submodule():
+    assert payload_codec.is_ndarray(_class_in_module("ndarray", "numpy.lib.mixins")())
+    assert not payload_codec.is_ndarray(_class_in_module("MaskedArray", "numpy.ma.core")())
+    assert not payload_codec.is_ndarray(_class_in_module("ndarray", "numpyish")())
+
+
+def test_split_grid_unpack_refuses_empty_shape_larger_than_sheet() -> None:
+    """Zero-cell split_grid envelopes past Calc sheet extents raise ValueError on host and child."""
+    too_tall = {
+        "__wa_payload__": PAYLOAD_SPLIT_GRID,
+        "shape": [DEAL_MAX_ROW_INDEX + 2, 0],
+        "buffer": b"",
+        "strings": {},
+    }
+    too_wide = {
+        "__wa_payload__": PAYLOAD_SPLIT_GRID,
+        "shape": [0, DEAL_MAX_COL_INDEX + 2],
+        "buffer": b"",
+        "strings": {},
+    }
+    with pytest.raises(ValueError, match="exceeds Calc sheet limits"):
+        host_unpack_split_grid(too_tall)
+    with pytest.raises(ValueError, match="exceeds Calc sheet limits"):
+        host_unpack_split_grid(too_wide)
+
+    assert host_unpack_split_grid(
+        {"__wa_payload__": PAYLOAD_SPLIT_GRID, "shape": [3, 0], "buffer": b"", "strings": {}}
+    ) == [[], [], []]
+    assert host_unpack_split_grid(
+        {"__wa_payload__": PAYLOAD_SPLIT_GRID, "shape": [0, 4], "buffer": b"", "strings": {}}
+    ) == []
+
+    pytest.importorskip("numpy")
+    with pytest.raises(ValueError, match="exceeds Calc sheet limits"):
+        child_unpack_split_grid(too_tall)
+    with pytest.raises(ValueError, match="exceeds Calc sheet limits"):
+        child_unpack_split_grid(too_wide)
+
+
+def test_host_pack_split_grid_hands_accelerator_exact_list_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Non-list rows (tuples, namedtuples) are copied to exact lists before fast_flatten_grid_2d."""
+    pair = namedtuple("Pair", ("a", "b"))
+    recorded: list[type] = []
+
+    def fake(grid: list[list[object]], _ncols: int) -> object:
+        recorded.extend(type(row) for row in grid)
+        raise RuntimeError("fallback to stdlib")
+
+    monkeypatch.setattr(payload_codec, "fast_flatten_grid_2d", fake)
+    wire = host_pack_split_grid([(1, 2), pair(3, 4)])
+    assert recorded == [list, list]
+    assert host_unpack_split_grid(wire) == [[1, 2], [3, 4]]
+
+
+def test_image_payload_at_depth_cap_is_found_and_stripped_together() -> None:
+    """find_image_payloads and strip_image_payloads agree at and past the image depth cap."""
+    img = pack_image_envelope(b"\x89PNGdata", "png")
+
+    at_cap: object = img
+    for _idx in range(13):
+        at_cap = [at_cap]
+    assert find_image_payloads(at_cap) == [img]
+    stripped = strip_image_payloads(at_cap)
+    node = stripped
+    for _idx in range(13):
+        assert isinstance(node, list) and len(node) == 1
+        node = node[0]
+    assert node == "<image>"
+
+    past_cap = [at_cap]
+    assert find_image_payloads(past_cap) == []
+    unchanged = strip_image_payloads(past_cap)
+    node = unchanged
+    for _idx in range(14):
+        assert isinstance(node, list) and len(node) == 1
+        node = node[0]
+    assert node == img

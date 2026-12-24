@@ -105,3 +105,81 @@ def test_host_pack_falls_back_when_cython_disabled() -> None:
         wire = host_pack_data(grid, force="always")
     assert wire["strings"] == {1: "x", 3: "y"}
     assert wire["shape"] == [2, 2]
+
+
+def test_huge_int_and_complex_scalar_pack_parity() -> None:
+    """Accelerator and stdlib must both stringify overflow ints and complex scalars.
+
+    These cells are not in the always-vs-never corpus: force="never" keeps the
+    raw int or complex, and split_grid stores text on purpose.
+    """
+    np = pytest.importorskip("numpy")
+    from splitgrid.codec import host_pack_split_grid, host_unpack_split_grid
+
+    huge = 10**400
+    grids: list[list[Any] | list[list[Any]]] = [
+        [[huge, -huge]],
+        [["02138", huge]],
+        [huge, 1, -huge],
+        ["x", -huge],
+        [[np.complex64(1 + 2j), np.complex128(1 + 2j), np.clongdouble(1 + 2j)]],
+        [["z", np.complex64(1 + 2j)]],
+    ]
+    for grid in grids:
+        with cython_accelerator_context(enabled=False):
+            py_wire = host_pack_split_grid(grid)
+            py_back = host_unpack_split_grid(py_wire)
+        with cython_accelerator_context(enabled=True):
+            cy_wire = host_pack_split_grid(grid)
+            cy_back = host_unpack_split_grid(cy_wire)
+        assert py_wire["strings"] == cy_wire["strings"]
+        assert py_back == cy_back
+
+
+def test_custom_object_parity() -> None:
+    """Objects that fail float coercion become the same text in Python and Cython."""
+
+    class CustomObject:
+        def __str__(self) -> str:
+            return "custom_str"
+
+    assert_cython_vs_python_flatten_parity([[CustomObject(), 1.0], [2.5, CustomObject()]], label="custom object parity")
+
+
+def test_int_subclass_after_text_cell_parity() -> None:
+    """Int subclasses after a text cell match between Python and Cython.
+
+    Both column kinds and host unpack results must agree across pure Python and
+    the Cython accelerator. This verifies that classes named float16 or boolish
+    that inherit from int preserve int semantics regardless of earlier text cells.
+    """
+    from splitgrid.codec import (
+        _flatten_grid_to_components,
+        host_pack_split_grid,
+        host_unpack_split_grid,
+    )
+
+    class Widget(int):
+        pass
+
+    class float16(int):
+        pass
+
+    class boolish(int):
+        pass
+
+    grids: list[list[Any] | list[list[Any]]] = [
+        [["x", Widget(7)]],
+        [["x", float16(7)]],
+        [["x", boolish(7)]],
+        ["x", float16(7)],
+    ]
+    for grid in grids:
+        with cython_accelerator_context(enabled=True):
+            cy_kinds = _flatten_grid_to_components(grid)[2]
+            cy_unpacked = host_unpack_split_grid(host_pack_split_grid(grid))
+        with cython_accelerator_context(enabled=False):
+            py_kinds = _flatten_grid_to_components(grid)[2]
+            py_unpacked = host_unpack_split_grid(host_pack_split_grid(grid))
+        assert cy_kinds == py_kinds
+        assert cy_unpacked == py_unpacked

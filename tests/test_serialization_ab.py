@@ -22,6 +22,7 @@ from hypothesis import HealthCheck, assume, example, given, settings
 
 from splitgrid.codec import (
     child_pack_result,
+    child_unpack_split_grid,
     host_pack_data,
     host_unpack_data,
     is_split_grid,
@@ -33,7 +34,6 @@ from tests.serialization_ab_support import (
     ab_hypothesis_max_examples,
     all_codec_ab_cases,
     assert_codec_split_vs_nosplit_parity,
-    codec_child_materialization,
     expect_child_list_not_ndarray,
     fancier_result_strategy,
     flatten_semantic_cells,
@@ -81,7 +81,7 @@ def test_child_materialization_type(case: AbGridCase) -> None:
     """Under force=always: numeric-only → ndarray; any string → nested list."""
     np = pytest.importorskip("numpy")
     grid = prepare_grid(case)
-    child = codec_child_materialization(grid, force="always")
+    child = child_unpack_split_grid(host_pack_data(grid, force="always"))
     if expect_child_list_not_ndarray(grid if isinstance(grid, list) else [grid]):
         assert isinstance(child, list)
         assert not isinstance(child, np.ndarray)
